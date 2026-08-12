@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>情报系统 · 实时聚类信号</title>
+<title>情报系统 · 实时信号流</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
@@ -12,12 +12,13 @@
 <style>
   body { overflow-x: hidden; }
   .hero-count { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .stage-button { border: 1px solid var(--line); color: var(--bone-mute); transition: all .16s ease; }
+  .stage-button:hover { color: var(--bone); border-color: var(--bone-mute); }
+  .stage-button.active { color: var(--signal); border-color: var(--signal-dim); background: color-mix(in srgb, var(--signal-dim) 28%, transparent); }
 </style>
 </head>
 <body>
-<div x-data="feed()" x-init="init()" x-cloak>
-
-  <!-- ============ SHELL HEADER ============ -->
+<div x-data="signalFeed()" x-init="init()" x-cloak>
   <header class="shell-header">
     <div class="max-w-5xl mx-auto px-5 md:px-8 py-3.5 flex items-center justify-between gap-3 flex-wrap">
       <div class="flex items-center gap-3">
@@ -27,10 +28,11 @@
       <div class="flex items-center gap-5">
         <div class="flex items-center gap-2">
           <span class="status-dot" :class="!online && 'down'"></span>
-          <span class="mono text-xs text-[var(--bone-dim)]" x-text="online ? 'ONLINE' : 'OFFLINE'"></span>
+          <span class="mono text-xs text-[var(--bone-dim)]" x-text="online ? 'STREAMING' : 'OFFLINE'"></span>
         </div>
         <nav class="flex items-center gap-3 sm:gap-5 overflow-x-auto scrollbar-thin">
           <a href="/static/index.html" class="nav-tab active">信号流</a>
+          <a href="/static/clusters.html" class="nav-tab">聚类推理</a>
           <a href="/static/filter.html" class="nav-tab">过滤机制</a>
           <a href="/static/sources.html" class="nav-tab">信源</a>
           <a href="/static/console.html" class="nav-tab">操作台</a>
@@ -40,175 +42,173 @@
     <div class="sweep-track"><div class="sweep-bar"></div></div>
   </header>
 
-  <!-- ============ TOP METRICS STRIP ============ -->
   <div class="border-b hairline">
-    <div class="max-w-5xl mx-auto px-5 md:px-8 py-5 grid grid-cols-2 md:grid-cols-4 gap-6">
-      <div>
-        <div class="eyebrow mb-1.5">记忆池事件</div>
-        <div class="hero-count text-2xl text-[var(--bone)]" x-text="metrics.memory_events ?? '—'"></div>
+    <div class="max-w-5xl mx-auto px-5 md:px-8 py-5 flex flex-col md:flex-row md:items-center justify-between gap-5">
+      <div class="grid grid-cols-3 gap-8">
+        <div><div class="eyebrow mb-1.5">当前信号</div><div class="hero-count text-2xl text-[var(--bone)]" x-text="signals.length"></div></div>
+        <div><div class="eyebrow mb-1.5">高优先级</div><div class="hero-count text-2xl text-[var(--alert-high)]" x-text="highCount"></div></div>
+        <div><div class="eyebrow mb-1.5">新增</div><div class="hero-count text-2xl text-[var(--signal)]" x-text="newCount"></div></div>
       </div>
       <div>
-        <div class="eyebrow mb-1.5">在线规则</div>
-        <div class="hero-count text-2xl text-[var(--bone)]" x-text="metrics.active_rules ?? '—'"></div>
-      </div>
-      <div>
-        <div class="eyebrow mb-1.5">接入信源</div>
-        <div class="hero-count text-2xl text-[var(--bone)]" x-text="metrics.connected_sources ?? '—'"></div>
-      </div>
-      <div>
-        <div class="eyebrow mb-1.5">高优先级</div>
-        <div class="hero-count text-2xl" :class="metrics.high_priority > 0 ? 'text-[var(--alert-high)]' : 'text-[var(--bone)]'" x-text="metrics.high_priority ?? '—'"></div>
+        <div class="eyebrow mb-2">刷新频率</div>
+        <div class="flex gap-2" role="group" aria-label="信号流更新频率">
+          <template x-for="seconds in refreshOptions" :key="seconds">
+            <button type="button" class="stage-button mono text-[11px] px-3 py-2"
+                    :class="refreshSeconds === seconds && 'active'" @click="setRefresh(seconds)"
+                    :aria-pressed="refreshSeconds === seconds">
+              <span x-text="seconds + ' 秒'"></span>
+            </button>
+          </template>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- ============ MAIN: TICKER STACK ============ -->
   <main class="max-w-5xl mx-auto px-5 md:px-8 py-8">
-    <div class="flex items-baseline justify-between mb-4">
-      <div class="flex items-center gap-2.5">
-        <h1 class="mono text-sm tracking-wide text-[var(--bone)]">最新聚类信号</h1>
-        <span class="live-chip" x-show="mode === 'clustered'">● LIVE</span>
-        <span class="mono text-[10px] tracking-wide text-[var(--bone-mute)] border border-[var(--line)] px-1.5 py-0.5" x-show="mode === 'signals'">未生成聚类 · 显示原始信号</span>
+    <div class="mb-7">
+      <div class="flex items-baseline justify-between gap-3 mb-3">
+        <div><div class="eyebrow">拉取过滤阶段</div><div class="text-xs text-[var(--bone-mute)] mt-1" x-text="stageConfig.description"></div></div>
+        <div class="flex items-center gap-2">
+          <span class="mono text-[10px] text-[var(--amber)] border border-[var(--line)] px-2 py-1" x-show="isFallback" x-text="dataSourceStage.toUpperCase().replace('STAGE', 'STAGE ') + ' 存量回填'"></span>
+          <span class="mono text-[10px] text-[var(--bone-mute)]" x-show="runId" x-text="'RUN · ' + runId"></span>
+        </div>
       </div>
-      <span class="mono text-[11px] text-[var(--bone-mute)]" x-text="lastUpdated ? '更新于 ' + timeAgo(lastUpdated) : ''"></span>
+      <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2" role="group" aria-label="拉取过滤阶段">
+        <template x-for="option in stages" :key="option.id">
+          <button type="button" class="stage-button text-left px-3 py-3 min-h-[76px]"
+                  :class="stage === option.id && 'active'" @click="setStage(option.id)"
+                  :aria-pressed="stage === option.id">
+            <span class="mono text-[9px] tracking-[.16em] opacity-60 block" x-text="option.id.toUpperCase().replace('STAGE', 'STAGE ')"></span>
+            <span class="text-xs mt-2 block" x-text="option.label"></span>
+          </button>
+        </template>
+      </div>
     </div>
 
-    <div x-show="!loading && clusters.length === 0" class="panel px-6 py-14 text-center">
+    <div class="flex items-baseline justify-between mb-4 gap-4">
+      <div class="flex items-center gap-2.5">
+        <h1 class="mono text-sm tracking-wide text-[var(--bone)]" x-text="stageConfig.label + ' · 最新信号'"></h1>
+        <span class="live-chip">● LIVE</span>
+      </div>
+      <span class="mono text-[11px] text-[var(--bone-mute)]" x-text="lastUpdated ? '同步于 ' + timeAgo(lastUpdated) : ''"></span>
+    </div>
+
+    <div x-show="!loading && signals.length === 0" class="panel px-6 py-14 text-center">
       <div class="mono text-sm text-[var(--bone-mute)]">暂无信号 — 等待下一次采集周期</div>
     </div>
 
-    <div class="panel">
-      <template x-for="(item, idx) in clusters" :key="item.id">
-        <div class="ticker-item px-4 md:px-5 py-4 flex gap-4 cursor-pointer"
-             :class="[idx === 0 && item._fresh ? 'ticker-enter' : '', depthClass(idx)]"
-             @click="item._open = !item._open">
+    <div class="panel" x-show="signals.length > 0">
+      <template x-for="(item, idx) in signals" :key="item.id">
+        <article class="ticker-item px-4 md:px-5 py-4 flex gap-4" :class="item._fresh ? 'ticker-enter' : ''">
           <div class="sev-bar flex-shrink-0" :class="'sev-' + item.severity"></div>
-
           <div class="flex-1 min-w-0">
             <div class="flex items-start justify-between gap-3">
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="eyebrow" x-text="item.category"></span>
-                <span class="mono text-[10px] text-[var(--bone-mute)]" x-text="'· ' + item.signal_count + ' 信号来源'"></span>
+                <span class="eyebrow" x-text="item.source_label"></span>
+                <span class="mono text-[10px] text-[var(--bone-mute)]" x-text="'· ' + item.category"></span>
+                <span class="mono text-[9px] text-[var(--signal)]" x-show="item._fresh">NEW</span>
               </div>
               <span class="mono text-[11px] text-[var(--bone-mute)] flex-shrink-0" x-text="timeAgo(item.created_at)"></span>
             </div>
-
-            <div class="mt-1.5 text-[15px] leading-snug text-[var(--bone)]"
-                 :class="idx === 0 && item._fresh && !item._typed ? 'type-cursor' : ''"
-                 x-text="idx === 0 && item._fresh ? item._typedTitle : item.title"></div>
-
-            <p class="mt-1.5 text-sm text-[var(--bone-dim)] leading-relaxed" x-show="item._open || idx < 3" x-text="item.summary"></p>
-
-            <div class="mt-2.5 flex items-center gap-2 flex-wrap" x-show="item._open">
-              <template x-for="src in item.sources" :key="src">
-                <span class="mono text-[10px] text-[var(--bone-dim)] border border-[var(--line)] px-1.5 py-0.5" x-text="src"></span>
-              </template>
-              <span class="mono text-[10px] text-[var(--signal)] ml-1" x-text="'置信度 ' + Math.round(item.confidence * 100) + '%'"></span>
-              <a x-show="item.url" :href="item.url" target="_blank" rel="noopener" @click.stop
-                 class="mono text-[10px] text-[var(--bone-mute)] hover:text-[var(--signal)] ml-1 underline underline-offset-2">原文 →</a>
+            <div class="mt-1.5 text-[15px] leading-snug text-[var(--bone)]" x-text="item.title"></div>
+            <p class="mt-1.5 text-sm text-[var(--bone-dim)] leading-relaxed" x-show="item.summary" x-text="item.summary"></p>
+            <div class="mt-2.5 flex items-center gap-3 flex-wrap">
+              <span class="mono text-[10px] text-[var(--bone-mute)]" x-show="item.rule_name" x-text="item.rule_name"></span>
+              <span class="mono text-[10px] text-[var(--signal)]" x-show="item.confidence > 0" x-text="'置信度 ' + Math.round(item.confidence * 100) + '%' "></span>
+              <a x-show="item.url" :href="item.url" target="_blank" rel="noopener" class="mono text-[10px] text-[var(--bone-mute)] hover:text-[var(--signal)] underline underline-offset-2">原文 →</a>
             </div>
           </div>
-        </div>
+        </article>
       </template>
     </div>
 
-    <div class="mt-3 flex justify-end">
-      <span class="mono text-[10.5px] text-[var(--bone-mute)]" x-text="'下一次轮询 · ' + pollLabel"></span>
+    <div class="mt-3 flex justify-between">
+      <span class="mono text-[10.5px] text-[var(--bone-mute)]">STAGE 决定查看哪一级处理结果；刷新频率只控制页面同步</span>
+      <span class="mono text-[10.5px] text-[var(--bone-mute)]" x-text="'下一次同步 · ' + countdown + 's'"></span>
     </div>
   </main>
 
   <footer class="max-w-5xl mx-auto px-5 md:px-8 py-8 border-t hairline">
-    <p class="mono text-[10.5px] text-[var(--bone-mute)]">Source → Event → Rule → AI → Alert</p>
+    <p class="mono text-[10.5px] text-[var(--bone-mute)]">Source → Event → Rule → Signal Stream</p>
   </footer>
-
 </div>
 
 <script>
-function feed() {
+function signalFeed() {
   return {
-    clusters: [],
-    metrics: {},
-    mode: 'clustered',
-    online: true,
-    loading: true,
-    lastUpdated: null,
-    pollLabel: '30s',
-    _seen: new Set(),
-    _poll: null,
+    signals: [], online: true, loading: true, lastUpdated: null, newCount: 0,
+    stage: localStorage.getItem('pipeline-stage') || 'stage6',
+    refreshSeconds: Number(localStorage.getItem('signal-refresh-seconds')) || 10,
+    countdown: 10, runId: null, isFallback: false, dataSourceStage: '',
+    stages: [
+      { id: 'stage1', label: '原始采集', description: 'RSS collector 拉取全部条目' },
+      { id: 'stage2', label: '去重', description: 'url_hash + content_hash 双层去重' },
+      { id: 'stage3', label: '硬性过滤', description: '质量下限 · 黑名单 · 垃圾模式' },
+      { id: 'stage4', label: '打分', description: '按公式计算 pre_score' },
+      { id: 'stage5', label: 'Top-K 截取', description: '按分数降序取前 K' },
+      { id: 'stage6', label: '告警阈值', description: '达到 score 阈值后生成告警' },
+    ],
+    refreshOptions: [3, 10, 30],
+    _seen: new Set(), _poll: null, _ticker: null,
+    get stageConfig() { return this.stages.find(s => s.id === this.stage) || this.stages[5]; },
+    get highCount() { return this.signals.filter(s => ['high', 'critical'].includes(s.severity)).length; },
 
     async init() {
-      await this.fetchOverview(true);
-      this._poll = setInterval(() => this.fetchOverview(false), 30000);
+      if (!this.stages.some(s => s.id === this.stage)) this.stage = 'stage6';
+      if (!this.refreshOptions.includes(this.refreshSeconds)) this.refreshSeconds = 10;
+      this.countdown = this.refreshSeconds;
+      await this.fetchSignals(true);
+      this.restartPolling();
     },
-
-    async fetchOverview(isFirst) {
+    async setStage(id) {
+      this.stage = id;
+      localStorage.setItem('pipeline-stage', id);
+      this.signals = []; this._seen = new Set(); this.loading = true; this.newCount = 0;
+      await this.fetchSignals(true);
+    },
+    setRefresh(seconds) {
+      this.refreshSeconds = seconds;
+      localStorage.setItem('signal-refresh-seconds', String(seconds));
+      this.restartPolling();
+    },
+    restartPolling() {
+      clearInterval(this._poll); clearInterval(this._ticker);
+      this.countdown = this.refreshSeconds;
+      this._poll = setInterval(() => this.fetchSignals(false), this.refreshSeconds * 1000);
+      this._ticker = setInterval(() => { this.countdown = this.countdown <= 1 ? this.refreshSeconds : this.countdown - 1; }, 1000);
+    },
+    async fetchSignals(isFirst) {
       try {
-        const res = await fetch('/dashboard-api/overview');
+        const res = await fetch('/dashboard-api/signals?limit=100&stage=' + encodeURIComponent(this.stage), { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
-        this.online = true;
-        this.mode = data.mode || 'clustered';
-        this.metrics = data.metrics || {};
-        this.lastUpdated = Date.now();
-
-        const incoming = (data.clusters || []).map(c => ({ ...c, _open: false, _fresh: false, _typed: true }));
-
+        const incoming = (data.signals || []).map(s => ({ ...s, _fresh: !isFirst && !this._seen.has(s.id) }));
+        this.newCount = incoming.filter(s => s._fresh).length;
+        incoming.forEach(s => this._seen.add(s.id));
         if (isFirst) {
-          this.clusters = incoming;
-          incoming.forEach(c => this._seen.add(c.id));
+          this.signals = incoming;
         } else {
-          const fresh = incoming.filter(c => !this._seen.has(c.id));
-          fresh.forEach(c => this._seen.add(c.id));
-          if (fresh.length) {
-            const newest = fresh[0];
-            newest._fresh = true;
-            newest._typed = false;
-            newest._typedTitle = '';
-            this.clusters = [newest, ...fresh.slice(1), ...this.clusters].slice(0, 40);
-            this.typeTitle(newest);
-          }
+          const incomingIds = new Set(incoming.map(s => s.id));
+          const history = this.signals.filter(s => !incomingIds.has(s.id));
+          this.signals = [...incoming, ...history].slice(0, 200);
         }
-      } catch (e) {
+        this.runId = data.run_id || null;
+        this.isFallback = Boolean(data.is_fallback);
+        this.dataSourceStage = data.data_source_stage || this.stage;
+        this.online = true; this.lastUpdated = Date.now(); this.countdown = this.refreshSeconds;
+      } catch (error) {
         this.online = false;
-        console.error('拉取信号流失败:', e);
-      } finally {
-        this.loading = false;
-      }
+        console.error('拉取信号流失败:', error);
+      } finally { this.loading = false; }
     },
-
-    typeTitle(item) {
-      const full = item.title || '';
-      let i = 0;
-      const step = () => {
-        item._typedTitle = full.slice(0, i);
-        i++;
-        if (i <= full.length) {
-          requestAnimationFrame(() => setTimeout(step, 14));
-        } else {
-          item._typed = true;
-        }
-      };
-      step();
-    },
-
-    depthClass(idx) {
-      if (idx <= 1) return '';
-      if (idx === 2) return 'depth-1';
-      if (idx === 3) return 'depth-2';
-      if (idx <= 6) return 'depth-3';
-      if (idx <= 12) return 'depth-4';
-      return 'depth-far';
-    },
-
-    timeAgo(dateStr) {
-      if (!dateStr) return '';
-      const diff = Date.now() - new Date(dateStr).getTime();
-      const mins = Math.floor(diff / 60000);
-      if (mins < 1) return '刚刚';
-      if (mins < 60) return mins + ' 分钟前';
-      const hours = Math.floor(mins / 60);
-      if (hours < 24) return hours + ' 小时前';
-      const days = Math.floor(hours / 24);
-      return days + ' 天前';
+    timeAgo(value) {
+      if (!value) return '';
+      const diff = Math.max(0, Date.now() - new Date(value).getTime());
+      const seconds = Math.floor(diff / 1000);
+      if (seconds < 60) return seconds < 5 ? '刚刚' : seconds + ' 秒前';
+      const minutes = Math.floor(seconds / 60); if (minutes < 60) return minutes + ' 分钟前';
+      const hours = Math.floor(minutes / 60); if (hours < 24) return hours + ' 小时前';
+      return Math.floor(hours / 24) + ' 天前';
     },
   };
 }
