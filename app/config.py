@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     pm_wide_breaking_threshold: float = 0.3           # 复合 breaking score 进入 Tier 2 的阈值
     pm_wide_max_tier2: int = 50                      # Tier 2 最大市场数上限
 
+    # Polymarket 告警门槛（Tier 2 之后）
+    pm_alert_min_anomaly: float = 0.25               # 低于该 anomaly_score 不生成告警
+    pm_exclude_sports: bool = True                   # 过滤体育/电竞盘口噪音
+
     # Feishu Webhook
     feishu_webhook_url: str = ""
     feishu_webhook_secret: str = ""
@@ -70,7 +74,7 @@ class Settings(BaseSettings):
     alert_max_polymarket: int = 50000
 
     # 财联社 (CLS)
-    cls_base_url: str = "https://www.cls.cn/nodeapi"
+    cls_base_url: str = "https://www.cls.cn/v1"
     cls_fetch_limit: int = 50
 
     # Reddit

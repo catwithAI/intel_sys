@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>情报系统 · 聚类推理</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<link rel="stylesheet" href="/static/assets/theme.css">
+<style>
+  .cluster-card { border-bottom: 1px solid var(--line); }
+  .cluster-card:last-child { border-bottom: 0; }
+  .detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); }
+  .detail-cell { background: var(--panel); padding: .8rem 1rem; }
+  @media (max-width: 640px) { .detail-grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div x-data="clusterBoard()" x-init="init()" x-cloak>
+  <header class="shell-header">
+    <div class="max-w-5xl mx-auto px-5 md:px-8 py-3.5 flex items-center justify-between gap-3 flex-wrap">
+      <div class="flex items-center gap-3"><span class="brand-mark">情报系统</span><span class="brand-sub hidden sm:inline">INFERENCE&nbsp;CLUSTER&nbsp;BOARD</span></div>
+      <div class="flex items-center gap-5">
+        <div class="flex items-center gap-2"><span class="status-dot" :class="!online && 'down'"></span><span class="mono text-xs text-[var(--bone-dim)]" x-text="online ? 'ONLINE' : 'OFFLINE'"></span></div>
+        <nav class="flex items-center gap-3 sm:gap-5 overflow-x-auto scrollbar-thin">
+          <a href="/static/index.html" class="nav-tab">信号流</a>
+          <a href="/static/clusters.html" class="nav-tab active">聚类推理</a>
+          <a href="/static/filter.html" class="nav-tab">过滤机制</a>
+          <a href="/static/sources.html" class="nav-tab">信源</a>
+          <a href="/static/console.html" class="nav-tab">操作台</a>
+        </nav>
+      </div>
+    </div>
+    <div class="sweep-track"><div class="sweep-bar"></div></div>
+  </header>
+
+  <div class="border-b hairline">
+    <div class="max-w-5xl mx-auto px-5 md:px-8 py-5 grid grid-cols-3 gap-6">
+      <div><div class="eyebrow mb-1.5">推理结论</div><div class="hero-count mono text-2xl text-[var(--bone)]" x-text="clusters.length"></div></div>
+      <div><div class="eyebrow mb-1.5">高优先级</div><div class="hero-count mono text-2xl text-[var(--alert-high)]" x-text="highPriority"></div></div>
+      <div><div class="eyebrow mb-1.5">推理状态</div><div class="mono text-sm mt-2 text-[var(--signal)]" x-text="clusters.length ? 'READY' : 'WAITING'"></div></div>
+    </div>
+  </div>
+
+  <main class="max-w-5xl mx-auto px-5 md:px-8 py-8">
+    <div class="flex items-baseline justify-between mb-4 gap-4">
+      <div><h1 class="mono text-sm tracking-wide text-[var(--bone)]">跨事件聚类推理</h1><p class="text-xs text-[var(--bone-mute)] mt-1">这里仅展示模型根据多源事件推理得到的信息</p></div>
+      <span class="mono text-[11px] text-[var(--bone-mute)]" x-text="lastUpdated ? '更新于 ' + timeAgo(lastUpdated) : ''"></span>
+    </div>
+
+    <div x-show="!loading && clusters.length === 0" class="panel px-6 py-14 text-center">
+      <div class="mono text-sm text-[var(--bone-mute)]">尚无聚类推理结果</div>
+      <div class="text-xs text-[var(--bone-mute)] mt-2">关联推理任务完成后，结论会出现在这里</div>
+    </div>
+
+    <div class="panel" x-show="clusters.length > 0">
+      <template x-for="item in clusters" :key="item.id">
+        <article class="cluster-card px-4 md:px-5 py-5">
+          <div class="flex gap-4 cursor-pointer" @click="item._open = !item._open">
+            <div class="sev-bar flex-shrink-0" :class="'sev-' + item.severity"></div>
+            <div class="flex-1 min-w-0">
+              <div class="flex items-start justify-between gap-3">
+                <div class="flex gap-2 items-center flex-wrap"><span class="eyebrow" x-text="item.category"></span><span class="mono text-[10px] text-[var(--bone-mute)]" x-text="item.signal_count + ' 个关联事件'"></span></div>
+                <span class="mono text-[11px] text-[var(--bone-mute)] whitespace-nowrap" x-text="timeAgo(item.created_at)"></span>
+              </div>
+              <h2 class="mt-1.5 text-[16px] leading-snug text-[var(--bone)]" x-text="item.title"></h2>
+              <p class="mt-2 text-sm text-[var(--bone-dim)] leading-relaxed" x-text="item.summary || item.reasoning"></p>
+              <div class="mt-3 flex items-center gap-2 flex-wrap">
+                <template x-for="source in item.sources" :key="source"><span class="mono text-[10px] border border-[var(--line)] px-1.5 py-0.5 text-[var(--bone-dim)]" x-text="source"></span></template>
+                <span class="mono text-[10px] text-[var(--signal)]" x-text="'置信度 ' + Math.round(item.confidence * 100) + '%' "></span>
+                <span class="mono text-[10px] text-[var(--bone-mute)] ml-auto" x-text="item._open ? '收起 −' : '查看推理细节 +' "></span>
+              </div>
+            </div>
+          </div>
+
+          <div x-show="item._open" x-transition class="ml-0 md:ml-5 mt-4">
+            <div class="detail-grid">
+              <div class="detail-cell"><div class="eyebrow mb-1.5">判断 / 方向</div><div class="text-sm text-[var(--bone)]" x-text="item.direction || '持续观察'"></div></div>
+              <div class="detail-cell"><div class="eyebrow mb-1.5">时间框架</div><div class="text-sm text-[var(--bone)]" x-text="item.timeframe || '未指定'"></div></div>
+              <div class="detail-cell"><div class="eyebrow mb-1.5">周期阶段</div><div class="text-sm text-[var(--bone)]" x-text="item.cycle_phase || '未判断'"></div></div>
+              <div class="detail-cell"><div class="eyebrow mb-1.5">拥挤度</div><div class="text-sm text-[var(--bone)]" x-text="item.crowdedness ?? '未判断'"></div></div>
+            </div>
+            <div class="mt-3 border border-[var(--line)] px-4 py-3" x-show="item.reasoning"><div class="eyebrow mb-2">推理链</div><p class="text-sm text-[var(--bone-dim)] leading-relaxed" x-text="item.reasoning"></p></div>
+            <div class="mt-3 grid md:grid-cols-2 gap-3">
+              <div class="border border-[var(--line)] px-4 py-3" x-show="positive(item).length || negative(item).length">
+                <div class="eyebrow mb-2">边际信号</div>
+                <template x-for="signal in positive(item)" :key="'p-' + signal"><div class="text-xs text-[var(--signal)] mb-1" x-text="'+ ' + signal"></div></template>
+                <template x-for="signal in negative(item)" :key="'n-' + signal"><div class="text-xs text-[var(--alert-high)] mb-1" x-text="'− ' + signal"></div></template>
+              </div>
+              <div class="border border-[var(--line)] px-4 py-3" x-show="item.related_assets.length || item.risks">
+                <div class="eyebrow mb-2">资产与风险</div>
+                <div class="flex gap-1.5 flex-wrap mb-2"><template x-for="asset in item.related_assets" :key="String(asset)"><span class="mono text-[10px] text-[var(--bone-dim)]" x-text="assetLabel(asset)"></span></template></div>
+                <p class="text-xs text-[var(--alert-high)] leading-relaxed" x-text="item.risks"></p>
+              </div>
+            </div>
+          </div>
+        </article>
+      </template>
+    </div>
+  </main>
+
+  <footer class="max-w-5xl mx-auto px-5 md:px-8 py-8 border-t hairline"><p class="mono text-[10.5px] text-[var(--bone-mute)]">Memory Pool → Cross-event Reasoning → Cluster Insight</p></footer>
+</div>
+
+<script>
+function clusterBoard() {
+  return {
+    clusters: [], online: true, loading: true, lastUpdated: null, highPriority: 0, _poll: null,
+    async init() { await this.fetchClusters(); this._poll = setInterval(() => this.fetchClusters(), 60000); },
+    async fetchClusters() {
+      try {
+        const res = await fetch('/dashboard-api/clusters?limit=40', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        const openIds = new Set(this.clusters.filter(c => c._open).map(c => c.id));
+        this.clusters = (data.clusters || []).map(c => ({ ...c, _open: openIds.has(c.id) }));
+        this.highPriority = data.high_priority || 0; this.lastUpdated = Date.now(); this.online = true;
+      } catch (error) { this.online = false; console.error('拉取聚类推理失败:', error); }
+      finally { this.loading = false; }
+    },
+    positive(item) { return Array.isArray(item.marginal_signals?.positive) ? item.marginal_signals.positive : []; },
+    negative(item) { return Array.isArray(item.marginal_signals?.negative) ? item.marginal_signals.negative : []; },
+    assetLabel(asset) { return typeof asset === 'string' ? asset : (asset?.name || asset?.symbol || JSON.stringify(asset)); },
+    timeAgo(value) {
+      if (!value) return '';
+      const mins = Math.floor(Math.max(0, Date.now() - new Date(value).getTime()) / 60000);
+      if (mins < 1) return '刚刚'; if (mins < 60) return mins + ' 分钟前';
+      const hours = Math.floor(mins / 60); if (hours < 24) return hours + ' 小时前';
+      return Math.floor(hours / 24) + ' 天前';
+    },
+  };
+}
+</script>
+</body>
+</html>

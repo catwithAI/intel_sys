@@ -64,7 +64,10 @@ async def execute_rule(
     except asyncio.CancelledError:
         logger.info("Rule %s cancelled (shutdown)", rule_name)
     except Exception:
+        # 必须向上抛出：否则 APScheduler 会把失败的任务记为
+        # "executed successfully"，导致 Redis 断连这类故障静默潜伏。
         logger.exception("Rule %s failed", rule_name)
+        raise
 
 
 @asynccontextmanager

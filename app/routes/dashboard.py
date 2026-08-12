@@ -25,6 +25,15 @@ SOURCE_META: dict[str, dict[str, str]] = {
     "polymarket": {"label": "Polymarket", "family": "market", "region": "GLOBAL"},
 }
 
+PIPELINE_STAGES = {
+    "stage1": {"label": "原始采集", "description": "RSS collector 拉取全部条目"},
+    "stage2": {"label": "去重", "description": "url_hash + content_hash 双层去重"},
+    "stage3": {"label": "硬性过滤", "description": "质量下限 · 黑名单 · 垃圾模式"},
+    "stage4": {"label": "打分", "description": "按公式计算 pre_score"},
+    "stage5": {"label": "Top-K 截取", "description": "按分数降序取前 K"},
+    "stage6": {"label": "告警阈值", "description": "达到阈值后生成告警"},
+}
+
 
 def _as_iso(value: Any) -> str | None:
     if value is None:
@@ -72,6 +81,14 @@ def _cluster_from_alert(alert: dict[str, Any], rank: int) -> dict[str, Any]:
         "sources": source_names[:5],
         "signal_count": max(len(chain), int(data.get("merged_count") or 1)),
         "direction": data.get("investment_direction") or data.get("timeframe") or "持续观察",
+        "reasoning": data.get("reasoning") or enrichment.get("analysis") or "",
+        "timeframe": data.get("timeframe") or "",
+        "risks": data.get("risks") or "",
+        "cycle_phase": data.get("cycle_phase") or "",
+        "crowdedness": data.get("crowdedness"),
+        "marginal_signals": data.get("marginal_signals") or {},
+        "related_assets": data.get("related_assets") or [],
+        "next_catalyst": data.get("next_catalyst") or {},
         "url": data.get("url") or "",
     }
 
@@ -85,6 +102,40 @@ def _fallback_cluster(alert: dict[str, Any], rank: int) -> dict[str, Any]:
         "signal_count": 1,
     })
     return cluster
+
+
+def _signal_from_alert(alert: dict[str, Any], rank: int) -> dict[str, Any]:
+    """Flatten a source alert into the live feed's stable presentation shape."""
+    event = alert.get("event") or {}
+    data = event.get("data") or {}
+    enrichment = alert.get("enrichment") or {}
+    source = str(alert.get("source") or event.get("source") or "unknown")
+    source_meta = SOURCE_META.get(source, {})
+    confidence = float(enrichment.get("confidence") or data.get("confidence") or 0)
+    return {
+        "id": alert.get("id") or event.get("id") or f"signal-{source}-{rank}",
+        "source": source,
+        "source_label": source_meta.get("label", source),
+        "category": data.get("category") or source_meta.get("family", "实时信号"),
+        "title": alert.get("title") or data.get("title") or "未命名信号",
+        "summary": enrichment.get("summary") or data.get("summary") or data.get("reasoning") or "",
+        "severity": alert.get("severity") or "medium",
+        "confidence": round(max(0.0, min(confidence, 1.0)), 2),
+        "created_at": alert.get("created_at") or event.get("timestamp"),
+        "url": data.get("url") or "",
+        "rule_name": alert.get("rule_name") or "",
+    }
+
+
+async def _recent_source_alerts(redis: Any, per_source: int = 20) -> list[dict[str, Any]]:
+    alerts: list[dict[str, Any]] = []
+    for source in SOURCE_META:
+        if source == "correlation":
+            continue
+        raws = await _safe_lrange(redis, f"alerts:{source}", 0, per_source - 1)
+        alerts.extend(value for raw in raws if (value := _json_object(raw)))
+    alerts.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+    return alerts
 
 
 def _parse_schedule(schedule: str) -> tuple[int, str]:
@@ -118,6 +169,13 @@ async def _safe_zcard(redis: Any, key: str) -> int:
         return int(await redis.zcard(key))
     except Exception:
         return 0
+
+
+async def _safe_get(redis: Any, key: str) -> Any:
+    try:
+        return await redis.get(key)
+    except Exception:
+        return None
 
 
 @router.get("/overview")
@@ -156,6 +214,84 @@ async def dashboard_overview(request: Request):
             "connected_sources": connected_sources,
             "high_priority": high_priority,
         },
+    }
+
+
+@router.get("/signals")
+async def dashboard_signals(request: Request, limit: int = 80, stage: str = "all"):
+    """Return all final signals or a real defense pipeline-stage snapshot."""
+    limit = max(1, min(limit, 200))
+    redis = request.app.state.redis
+
+    if stage in PIPELINE_STAGES:
+        raw_snapshot = await _safe_get(redis, f"dashboard:defense:{stage}")
+        snapshot = _json_object(raw_snapshot) if raw_snapshot else None
+        signals = (snapshot or {}).get("signals") or []
+        data_source_stage = stage
+
+        # A downstream item necessarily passed every earlier stage. On upgrades
+        # without historical snapshots, use the nearest available downstream
+        # snapshot until a new collection fills the selected stage itself.
+        if not signals:
+            stage_number = int(stage.removeprefix("stage"))
+            for downstream_number in range(stage_number + 1, 7):
+                downstream_stage = f"stage{downstream_number}"
+                downstream_raw = await _safe_get(
+                    redis, f"dashboard:defense:{downstream_stage}"
+                )
+                downstream = _json_object(downstream_raw) if downstream_raw else None
+                downstream_signals = (downstream or {}).get("signals") or []
+                if downstream_signals:
+                    signals = downstream_signals
+                    snapshot = downstream
+                    data_source_stage = downstream_stage
+                    break
+
+        # Existing final defense alerts are the durable last-resort backfill.
+        if not signals:
+            raws = await _safe_lrange(redis, "alerts:defense", 0, limit - 1)
+            alerts = [value for raw in raws if (value := _json_object(raw))]
+            signals = [_signal_from_alert(alert, idx) for idx, alert in enumerate(alerts)]
+            if signals:
+                data_source_stage = "stage6"
+
+        meta = PIPELINE_STAGES[stage]
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "signals": signals[:limit],
+            "count": min(len(signals), limit),
+            "stage": stage,
+            "stage_label": meta["label"],
+            "stage_description": meta["description"],
+            "run_id": (snapshot or {}).get("run_id"),
+            "data_source_stage": data_source_stage,
+            "is_fallback": data_source_stage != stage,
+        }
+
+    alerts = await _recent_source_alerts(redis, per_source=min(limit, 50))
+    signals = [_signal_from_alert(alert, idx) for idx, alert in enumerate(alerts[:limit])]
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "signals": signals,
+        "count": len(signals),
+    }
+
+
+@router.get("/clusters")
+async def dashboard_clusters(request: Request, limit: int = 40):
+    """Return AI-inferred cross-event clusters without substituting raw alerts."""
+    limit = max(1, min(limit, settings.alert_max_per_source))
+    redis = request.app.state.redis
+    raws = await _safe_lrange(redis, "alerts:correlation", 0, limit - 1)
+    alerts = [value for raw in raws if (value := _json_object(raw))]
+    clusters = [_cluster_from_alert(alert, idx) for idx, alert in enumerate(alerts)]
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "clusters": clusters,
+        "count": len(clusters),
+        "high_priority": sum(
+            1 for item in clusters if item["severity"] in ("high", "critical")
+        ),
     }
 
 

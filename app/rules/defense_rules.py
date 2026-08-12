@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timezone
 
 import httpx
@@ -23,6 +25,39 @@ from app.memory.pool import EventMemoryPool
 from app.models import Alert, Severity, SourceType
 
 logger = logging.getLogger(__name__)
+
+DASHBOARD_STAGE_TTL = 7 * 86400
+
+
+async def _publish_stage_snapshot(db, stage: str, run_id: str, items: list) -> None:
+    """Keep a lightweight view of each pipeline stage for the live dashboard."""
+    # A 304/not-modified collection produces an empty batch. Keep the last
+    # non-empty snapshot so the dashboard remains a stream, not a run log.
+    if not items:
+        return
+    rows = []
+    for item in items[:500]:
+        raw = asdict(item)
+        rows.append({
+            "id": raw.get("source_id") or uuid.uuid4().hex[:12],
+            "source": "defense",
+            "source_label": raw.get("site_name") or raw.get("site_id") or "防务信源",
+            "category": raw.get("family") or raw.get("collector") or "news",
+            "title": raw.get("title") or "未命名信号",
+            "summary": raw.get("summary_zh") or raw.get("summary_hint") or raw.get("body") or "",
+            "severity": _score_to_severity(float(raw.get("pre_score") or 0)).value,
+            "confidence": round(float(raw.get("pre_score") or 0), 3),
+            "created_at": raw.get("published_at"),
+            "url": raw.get("canonical_url") or raw.get("url") or "",
+            "rule_name": "ingest_defense_news",
+            "stage": stage,
+        })
+    payload = json.dumps(
+        {"run_id": run_id, "stage": stage, "signals": rows},
+        ensure_ascii=False,
+        default=str,
+    )
+    await db.set(f"dashboard:defense:{stage}", payload, ex=DASHBOARD_STAGE_TTL)
 
 
 def _score_to_severity(score: float) -> Severity:
@@ -122,6 +157,7 @@ async def ingest_defense_news(ctx: RuleContext) -> bool:
     stats["sources_not_modified"] = not_modified_count
     stats["sources_skipped_neg_cache"] = skipped_count
     stats["raw_events"] = len(raw_events)
+    await _publish_stage_snapshot(ctx.db, "stage1", run_id, raw_events)
 
     # 4. Normalize
     normalized = []
@@ -140,14 +176,18 @@ async def ingest_defense_news(ctx: RuleContext) -> bool:
     deduper = Deduper(ctx.db, settings.defense_dedup_ttl)
     unique = await deduper.filter_duplicates(normalized)
     stats["after_dedup"] = len(unique)
+    await _publish_stage_snapshot(ctx.db, "stage2", run_id, unique)
 
     # 7. Filter + Score
     scorer = Scorer()
     filtered = scorer.stage1_filter(unique, specs_map)
     stats["after_stage1"] = len(filtered)
+    await _publish_stage_snapshot(ctx.db, "stage3", run_id, filtered)
     scored = scorer.stage2_score(filtered, specs_map)
+    await _publish_stage_snapshot(ctx.db, "stage4", run_id, scored)
     top_events = scorer.topk(scored, settings.defense_topk)
     stats["after_stage2_topk"] = len(top_events)
+    await _publish_stage_snapshot(ctx.db, "stage5", run_id, top_events)
 
     # 7.5 Batch translate titles + summaries (with 1 retry)
     if top_events:
@@ -214,6 +254,37 @@ async def ingest_defense_news(ctx: RuleContext) -> bool:
             await ctx.db.ltrim(f"alerts:{SourceType.DEFENSE.value}", 0, settings.alert_max_per_source - 1)
 
     stats["alerts_generated"] = len(alerts)
+    stage6_rows = []
+    for alert in alerts:
+        data = alert.event.data
+        metadata = alert.event.metadata
+        stage6_rows.append({
+            "id": alert.id,
+            "source": "defense",
+            "source_label": metadata.get("site_name") or "防务信源",
+            "category": metadata.get("family") or "news",
+            "title": alert.title,
+            "summary": data.get("summary_zh") or data.get("summary_hint") or "",
+            "severity": alert.severity.value,
+            "confidence": float(data.get("pre_score") or 0),
+            "created_at": alert.created_at.isoformat(),
+            "url": data.get("canonical_url") or data.get("url") or "",
+            "rule_name": alert.rule_name,
+            "stage": "stage6",
+        })
+    if stage6_rows:
+        await ctx.db.set(
+            "dashboard:defense:stage6",
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "stage": "stage6",
+                    "signals": stage6_rows,
+                },
+                ensure_ascii=False,
+            ),
+            ex=DASHBOARD_STAGE_TTL,
+        )
 
     # Push to defense Feishu bot
     if alerts and defense_delivery:
