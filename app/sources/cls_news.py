@@ -16,7 +16,10 @@ class CLSNewsSource(BaseSource):
     """财联社电报列表 API 客户端。"""
 
     def __init__(self) -> None:
-        self._http = httpx.AsyncClient(timeout=10.0)
+        self._http = httpx.AsyncClient(
+            timeout=10.0,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
 
     @staticmethod
     def _gen_sign(params: dict) -> str:
@@ -38,7 +41,7 @@ class CLSNewsSource(BaseSource):
 
         try:
             resp = await self._http.get(
-                f"{settings.cls_base_url}/telegraphList", params=params
+                f"{settings.cls_base_url}/roll/get_roll_list", params=params
             )
             resp.raise_for_status()
             data = resp.json()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 from app.config import settings
 from app.corroboration.service import CorroborationService
@@ -36,6 +37,38 @@ def _calc_volume_ratio(volume_24h: float, avg_volume_7d: float) -> float:
     if avg_volume_7d <= 0:
         return 0.0
     return volume_24h / avg_volume_7d
+
+
+# 体育 / 电竞盘口关键词。Gamma /markets 接口不返回 category 与 tags
+# （category 恒为 None，tags 仅在 /events 上），因此按 slug + question 匹配。
+_SPORTS_KEYWORDS = frozenset({
+    # 电竞
+    "lol", "league-of-legends", "lck", "lec", "lcs", "lpl", "esports",
+    "csgo", "cs2", "valorant", "dota", "overwatch",
+    # 传统体育联赛
+    "nba", "nfl", "mlb", "nhl", "ncaa", "wnba", "ufc", "mma", "boxing",
+    "epl", "uefa", "fifa", "laliga", "seriea", "bundesliga", "mls",
+    "atp", "wta", "pga", "f1", "nascar",
+    # 通用赛事措辞
+    "vs", "vs.", "o/u", "over-under", "moneyline", "spread",
+})
+
+
+def _is_sports_market(event: Event) -> bool:
+    """判断是否为体育/电竞盘口。
+
+    这类市场每天开出大量短周期合约，价格波动剧烈且成交集中，
+    Tier 1 的 volume spike / price velocity 几乎必然触发，
+    但对情报场景没有价值。
+    """
+    slug = f"{event.data.get('event_slug', '')} {event.data.get('market_slug', '')}".lower()
+    slug_tokens = set(slug.replace("_", "-").split("-")) | set(slug.split())
+    if slug_tokens & _SPORTS_KEYWORDS:
+        return True
+
+    question = (event.data.get("question") or "").lower()
+    q_tokens = set(re.split(r"[^a-z0-9/.]+", question))
+    return bool(q_tokens & _SPORTS_KEYWORDS)
 
 
 async def _calc_price_velocity(ctx: RuleContext, condition_id: str, current_price: float) -> float:
@@ -187,6 +220,8 @@ async def _tier2_analyze(
 ) -> int:
     """Run full deep analysis on Tier 2 events. Returns number of alerts created."""
     alerts_created = 0
+    skipped_sports = 0
+    skipped_low_score = 0
 
     for event in deep_events:
         condition_id = event.data.get("condition_id", "")
@@ -260,6 +295,20 @@ async def _tier2_analyze(
         all_signals = wide_signals + deep_signals
 
         if not all_signals:
+            continue
+
+        # 噪音过滤 1：体育/电竞盘口。这类市场天然高频波动，
+        # wide signals 几乎必然触发，但不具情报价值。
+        if settings.pm_exclude_sports and _is_sports_market(event):
+            skipped_sports += 1
+            continue
+
+        # 噪音过滤 2：anomaly_score 门槛。
+        # 此前只判断 all_signals 非空，而 wide signals 必然存在
+        # （否则进不了 Tier 2），等于完全没有门槛，导致每个
+        # Tier 2 市场都会告警。
+        if anomaly_score < settings.pm_alert_min_anomaly:
+            skipped_low_score += 1
             continue
 
         # Dedup: check if alert already sent recently
@@ -385,6 +434,12 @@ async def _tier2_analyze(
         logger.info(
             "Polymarket alert: %s (breaking=%.2f, anomaly=%.2f)",
             question[:60], breaking_score, anomaly_score,
+        )
+
+    if skipped_sports or skipped_low_score:
+        logger.info(
+            "Tier 2 noise filter: %d sports/esports, %d below anomaly %.2f",
+            skipped_sports, skipped_low_score, settings.pm_alert_min_anomaly,
         )
 
     return alerts_created

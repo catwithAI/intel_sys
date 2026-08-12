@@ -211,3 +211,7 @@ agent_templates/_uploaded/
 *.csv
 *.xlsx
 logs/
+
+# 运行时产物
+exports/
+nohup.out
